@@ -9,6 +9,7 @@
 import type {
   Cadence,
   CredentialRef,
+  Split,
   Workflow,
   WorkflowEdge,
   WorkflowNode,
@@ -43,6 +44,25 @@ const WRITE_OPS: Record<string, Record<string, WriteKind> | WriteKind> = {
   whatsApp: 'send',
   discord: 'send',
   twilio: 'send',
+  microsoftOutlook: { send: 'send', reply: 'send', sendAndWait: 'send', sendMessage: 'send' },
+  microsoftTeams: { post: 'send', reply: 'send', sendAndWait: 'send', sendMessage: 'send', create: 'create', update: 'update' },
+  sendGrid: { send: 'send', create: 'create', upsert: 'upsert', delete: 'delete' },
+  sendInBlue: { send: 'send', sendTemplate: 'send', create: 'create', upsert: 'upsert', update: 'update', delete: 'delete' },
+  mailgun: 'send',
+  mailjet: 'send',
+  awsSes: 'send',
+  awsSns: 'send',
+  mattermost: 'send',
+  googleChat: 'send',
+  rocketchat: 'send',
+  matrix: 'send',
+  pushover: 'send',
+  signl4: 'send',
+  messageBird: 'send',
+  vonage: 'send',
+  plivo: 'send',
+  mocean: 'send',
+  msg91: 'send',
   hubspot: { create: 'create', upsert: 'upsert', update: 'update' },
   pipedrive: { create: 'create', update: 'update' },
   salesforce: { create: 'create', upsert: 'upsert', update: 'update' },
@@ -72,7 +92,37 @@ const WRITE_TARGETS: Record<string, string> = {
   telegram: 'Telegram',
   gmail: 'Gmail',
   whatsApp: 'WhatsApp',
+  microsoftOutlook: 'Outlook',
+  microsoftTeams: 'Microsoft Teams',
 };
+
+/**
+ * An export leaves out whatever was left at its default. The operation n8n runs
+ * when none is named, by node and then resource ('' is the node's default one).
+ */
+const DEFAULT_OPERATIONS: Record<string, Record<string, string>> = {
+  gmail: { '': 'send', message: 'send' },
+  microsoftOutlook: { '': 'send', message: 'send' },
+  microsoftTeams: { channelMessage: 'create', chatMessage: 'create' },
+  sendGrid: { mail: 'send' },
+  sendInBlue: { '': 'send', email: 'send' },
+  googleSheets: { '': 'read', sheet: 'read' },
+  slack: { user: 'info', search: 'search' },
+  discord: { member: 'getAll' },
+  telegram: { chat: 'get', file: 'get' },
+};
+
+/** A node that mostly sends also fetches. A list can come back empty; a get returns what was asked for. */
+const FETCHES_MANY = /^(getAll|getMany|search|history|replies)$/;
+const FETCHES_ONE =
+  /^(get|info|member|administrators|getPresence|getProfile|getPermalink|lookupByEmail|mediaUrlGet|mediaDownload|download)$/;
+
+function operationOf(st: string, params: any): string | undefined {
+  const resource = String(params.resource ?? '');
+  const op = typeof params.operation === 'string' ? params.operation : DEFAULT_OPERATIONS[st]?.[resource];
+  // Teams calls posting a message 'create', the same word it uses for making a channel.
+  return st === 'microsoftTeams' && resource.endsWith('Message') && op === 'create' ? 'post' : op;
+}
 
 /** Steps whose whole job is to let some items through and stop the rest. */
 const STRUCTURAL_GATES: Record<string, string> = {
@@ -106,15 +156,87 @@ function shortType(type: string): string {
   return type.split('.').pop() ?? type;
 }
 
+/** An IF sends every item down one of its two outputs. */
+const IF_SPLIT: Split = {
+  everyItemTakes: [0, 1],
+  emptyOutput: {
+    0: 'The condition can be false for every item.',
+    1: 'The condition can be true for every item.',
+  },
+};
+
+interface SwitchRouting {
+  split: Split;
+  /** The output only unmatched items reach, if there is one: n8n's "else". */
+  fallbackOnly: number | null;
+}
+
+/**
+ * How a Switch deals its items out, following n8n's own node: an item goes to
+ * the output of a rule it matches, and one that matches none is dropped unless
+ * a fallback output is set. null when the export doesn't say enough.
+ */
+function readSwitch(node: any): SwitchRouting | null {
+  const params = node.parameters ?? {};
+  const version = Number(node.typeVersion ?? 1);
+
+  if (params.mode === 'expression') {
+    // The expression names an output for every item; one it cannot name is an error, not a drop.
+    const count = Number(params.numberOutputs ?? params.outputsAmount ?? 4);
+    if (!Number.isInteger(count) || count < 1) return null;
+    const outputs = Array.from({ length: count }, (_, i) => i);
+    return {
+      split: {
+        everyItemTakes: outputs,
+        emptyOutput: Object.fromEntries(outputs.map((o) => [o, 'Every item can be sent to another branch of the Switch.'])),
+      },
+      fallbackOnly: null,
+    };
+  }
+  if (params.mode !== undefined && params.mode !== 'rules') return null;
+
+  const rules = version >= 3 ? params.rules?.values : params.rules?.rules;
+  if (!Array.isArray(rules) || rules.length === 0) return null;
+  // Version 1 rules each name their output; later ones use the rule's own position.
+  const ruleOutputs: number[] = rules.map((r: any, i: number) => (version < 2 ? Number(r?.output ?? 0) : i));
+  if (!ruleOutputs.every(Number.isInteger)) return null;
+
+  const setting = version >= 3 ? params.options?.fallbackOutput : params.fallbackOutput;
+  let fallback: number | null = null;
+  if (setting === 'extra' && version >= 3) fallback = rules.length;
+  else if (/^\d+$/.test(String(setting))) fallback = Number(setting);
+
+  const fallbackOnly = fallback !== null && !ruleOutputs.includes(fallback) ? fallback : null;
+  const ruleCause =
+    fallback === null
+      ? 'Every item can go to another branch of the Switch, or match no rule and be dropped.'
+      : 'Every item can go to another branch of the Switch.';
+  const emptyOutput: Split['emptyOutput'] = Object.fromEntries(ruleOutputs.map((o) => [o, ruleCause]));
+  if (fallbackOnly !== null) {
+    emptyOutput[fallbackOnly] = 'Every item can match a rule, leaving nothing for the fallback branch.';
+  }
+
+  return {
+    split: {
+      everyItemTakes: fallback === null ? null : [...new Set([...ruleOutputs, fallback])],
+      emptyOutput,
+    },
+    fallbackOnly,
+  };
+}
+
 function classify(node: any): { role: NodeRole; writeKind?: WriteKind; writeTarget?: string; zeroEmit: ZeroEmit | null } {
   const type: string = node.type ?? '';
   const st = shortType(type);
   const lower = type.toLowerCase();
   const params = node.parameters ?? {};
-  const op: string | undefined = typeof params.operation === 'string' ? params.operation : undefined;
+  const op = operationOf(st, params);
 
   if (st === 'stickyNote') return { role: 'note', zeroEmit: null };
-  if (TRIGGER_HINTS.some((h) => lower.includes(h))) return { role: 'trigger', zeroEmit: null };
+  // 'Respond to Webhook' answers a call; it starts nothing, whatever its name says.
+  if (st !== 'respondToWebhook' && TRIGGER_HINTS.some((h) => lower.includes(h))) {
+    return { role: 'trigger', zeroEmit: null };
+  }
   if (st === 'stopAndError') return { role: 'error-handler', zeroEmit: null };
 
   if (STRUCTURAL_GATES[st]) {
@@ -124,6 +246,10 @@ function classify(node: any): { role: NodeRole; writeKind?: WriteKind; writeTarg
   const writeSpec = WRITE_OPS[st];
   if (writeSpec) {
     if (typeof writeSpec === 'string') {
+      if (op && FETCHES_ONE.test(op)) return { role: 'read', zeroEmit: null };
+      if (op && FETCHES_MANY.test(op)) {
+        return { role: 'read', zeroEmit: { cause: `"${node.name}" can find no matching records.`, certainty: 'structural' } };
+      }
       return { role: 'write', writeKind: writeSpec, writeTarget: WRITE_TARGETS[st] ?? st, zeroEmit: null };
     }
     if (op && writeSpec[op]) {
@@ -215,17 +341,53 @@ function readCadence(nodes: any[]): Cadence {
 }
 
 /**
- * `onError: 'continueErrorOutput'` gives a node an error output after its
- * regular ones. Where that lands depends on how many regular outputs the node
- * has, which the export doesn't say: an IF has two, a write or read step one.
- * For anything else (Switch, loops, community nodes) we can't tell, so every
- * output is read as a regular one.
+ * How many regular outputs a step has, which the export doesn't say. A step has
+ * one unless its node is listed here. null when it can't be worked out.
  */
-function errorOutputIndex(node: any, role: NodeRole | undefined): number | null {
+function regularOutputs(node: any): number | null {
+  const params = node.parameters ?? {};
+  const version = Number(node.typeVersion ?? 1);
+
+  switch (shortType(node.type ?? '')) {
+    case 'if':
+      return 2;
+    case 'splitInBatches':
+      return version >= 3 ? 2 : 1;
+    case 'compareDatasets':
+      return 4;
+    case 'guardrails':
+      return params.operation === 'sanitize' ? 1 : 2;
+    case 'respondToWebhook':
+      return params.enableResponseOutput || params.options?.enableResponseOutput ? 2 : 1;
+    case 'sentimentAnalysis':
+      return String(params.options?.categories ?? 'Positive, Neutral, Negative').split(',').length;
+    case 'textClassifier': {
+      const categories = params.categories?.categories;
+      if (!Array.isArray(categories)) return null;
+      return categories.length + (params.options?.fallback === 'other' ? 1 : 0);
+    }
+    case 'switch': {
+      if (params.mode === 'expression') return Number(params.numberOutputs ?? params.outputsAmount ?? 4) || null;
+      if (version < 3) return 4;
+      const rules = params.rules?.values;
+      if (!Array.isArray(rules)) return null;
+      return rules.length + (params.options?.fallbackOutput === 'extra' ? 1 : 0);
+    }
+    default:
+      return 1;
+  }
+}
+
+/**
+ * `onError: 'continueErrorOutput'` gives a node an error output after its
+ * regular ones. `connected` is how many outputs the export wires up: anything
+ * past the error output means the count is wrong (a community node with several
+ * outputs), and every output is then read as a regular one.
+ */
+function errorOutputIndex(node: any, connected: number): number | null {
   if (node?.onError !== 'continueErrorOutput') return null;
-  if (shortType(node.type ?? '') === 'if') return 2;
-  if (role === 'write' || role === 'read') return 1;
-  return null;
+  const count = regularOutputs(node);
+  return count !== null && connected <= count + 1 ? count : null;
 }
 
 export function isN8nWorkflow(raw: any): boolean {
@@ -235,9 +397,24 @@ export function isN8nWorkflow(raw: any): boolean {
 export function parseN8n(raw: any): Workflow {
   const rawNodes: any[] = raw.nodes ?? [];
   const parseNotes: string[] = [];
+  const switches = new Map<any, SwitchRouting>();
+  // Hand-edited and generated exports can repeat an id, which would fold those
+  // steps into one. Names are what n8n keeps unique, so fall back to them.
+  const ids = rawNodes.map((n) => n.id).filter((id) => id !== undefined);
+  const repeatsAnId = new Set(ids).size < ids.length;
+  const idOf = (n: any): string => String((repeatsAnId ? n.name : n.id) ?? n.name ?? n.id);
 
   const nodes: WorkflowNode[] = rawNodes.map((n) => {
     const c = classify(n);
+    const st = shortType(n.type ?? '');
+    const routing = st === 'switch' ? readSwitch(n) : null;
+    if (routing) switches.set(n, routing);
+    const split = st === 'if' ? IF_SPLIT : routing?.split;
+    // With nowhere for an item to be dropped, "can fall through" would be wrong.
+    const zeroEmit: ZeroEmit | null =
+      routing && routing.split.everyItemTakes && c.zeroEmit
+        ? { ...c.zeroEmit, cause: 'Every item can be sent to another branch of the Switch.' }
+        : c.zeroEmit;
     const credentials: CredentialRef[] = Object.entries(n.credentials ?? {}).map(
       ([rawType, val]: [string, any]) => ({
         rawType,
@@ -247,13 +424,16 @@ export function parseN8n(raw: any): Workflow {
       }),
     );
     return {
-      id: String(n.id ?? n.name),
+      id: idOf(n),
       label: String(n.name ?? n.id ?? 'unnamed step'),
       platformType: String(n.type ?? ''),
       role: c.role,
       writeKind: c.writeKind,
       writeTarget: c.writeTarget,
-      zeroEmit: c.zeroEmit,
+      zeroEmit,
+      split,
+      inert: st === 'noOp',
+      onFailureOnly: st === 'errorTrigger',
       credentials,
       errorHandling: {
         hasErrorBranch: n.onError === 'continueErrorOutput',
@@ -266,27 +446,44 @@ export function parseN8n(raw: any): Workflow {
   });
 
   // n8n keys connections by node NAME; the model keys by id. Bridge it.
-  const idByName = new Map(rawNodes.map((n) => [String(n.name), String(n.id ?? n.name)]));
-  const roleByName = new Map(rawNodes.map((n, i) => [String(n.name), nodes[i].role]));
+  const idByName = new Map(rawNodes.map((n) => [String(n.name), idOf(n)]));
   const edges: WorkflowEdge[] = [];
+  let oddlyWritten = false;
   for (const [sourceName, outputs] of Object.entries<any>(raw.connections ?? {})) {
     const from = idByName.get(sourceName);
     if (!from) continue;
     const sourceNode = rawNodes.find((n) => String(n.name) === sourceName);
     const isIf = shortType(sourceNode?.type ?? '') === 'if';
-    const errorIndex = errorOutputIndex(sourceNode, roleByName.get(sourceName));
-    for (const [channel, groups] of Object.entries<any>(outputs ?? {})) {
-      (groups ?? []).forEach((group: any[], outputIndex: number) => {
-        (group ?? []).forEach((conn: any) => {
+    const fallbackOnly = switches.get(sourceNode)?.fallbackOnly ?? null;
+    // n8n writes `{ main: [[conn, …], …] }`. Hand-made and generated exports drop a level of it.
+    oddlyWritten ||= Array.isArray(outputs);
+    const channels = Array.isArray(outputs) ? { main: outputs } : (outputs ?? {});
+    for (const [channel, value] of Object.entries<any>(channels)) {
+      const list: any[] = Array.isArray(value) ? value : [];
+      const flat = list.some((entry) => entry && !Array.isArray(entry));
+      oddlyWritten ||= flat;
+      const groups: any[][] = (flat ? [list] : list).map((group) => group ?? []);
+      const connected = groups.reduce((count, group, i) => (group.length ? i + 1 : count), 0);
+      const errorIndex = channel === 'main' ? errorOutputIndex(sourceNode, connected) : null;
+      groups.forEach((group, outputIndex) => {
+        group.forEach((conn: any) => {
           const to = idByName.get(String(conn?.node));
           if (!to) return;
           let edgeChannel = channel;
-          if (channel === 'main' && outputIndex === errorIndex) edgeChannel = 'error';
+          if (outputIndex === errorIndex) edgeChannel = 'error';
           else if (channel === 'main' && isIf) edgeChannel = outputIndex === 0 ? 'true' : 'false';
-          edges.push({ from, to, channel: edgeChannel, gate: null });
+          else if (channel === 'main' && outputIndex === fallbackOnly) edgeChannel = 'else';
+          // `ai_*` connections hand a step its model, memory or tools.
+          const attachment = channel.startsWith('ai_');
+          edges.push({ from, to, channel: edgeChannel, output: outputIndex, attachment, gate: null });
         });
       });
     }
+  }
+  if (oddlyWritten) {
+    parseNotes.push(
+      'Some connections in this export are not written the way n8n writes them. They were read as far as they could be, so check the findings against the canvas.',
+    );
   }
 
   const triggerIds = nodes.filter((n) => n.role === 'trigger').map((n) => n.id);

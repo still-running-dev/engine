@@ -57,6 +57,25 @@ export interface ZeroEmit {
   certainty: 'structural' | 'possible';
 }
 
+/**
+ * How a step that deals items out between its outputs does the dealing: an IF,
+ * a Switch, an if-else, a router with a fallback route. A step without this
+ * gives every output whatever it emits.
+ */
+export interface Split {
+  /**
+   * Outputs that between them receive every item. null when an item can match
+   * none of them and be dropped.
+   */
+  everyItemTakes: number[] | null;
+  /**
+   * Plain-language reason an output can receive nothing, by output index.
+   * null: this step always feeds that output. Missing: the step's own
+   * `zeroEmit` cause applies.
+   */
+  emptyOutput: Record<number, string | null>;
+}
+
 export interface WorkflowNode {
   id: string;
   label: string;
@@ -67,6 +86,11 @@ export interface WorkflowNode {
   /** What the write lands in, when we can name it: 'Google Sheets', 'Airtable'. */
   writeTarget?: string;
   zeroEmit: ZeroEmit | null;
+  split?: Split;
+  /** Does nothing at all (a No-Op): what follows it still belongs to the branch that led there. */
+  inert?: boolean;
+  /** Starts a run only when something has already failed (an Error Trigger). */
+  onFailureOnly?: boolean;
   credentials: CredentialRef[];
   errorHandling: {
     /** An error branch or error route leaves this node. */
@@ -82,8 +106,12 @@ export interface WorkflowNode {
 export interface WorkflowEdge {
   from: string;
   to: string;
-  /** 'main' | 'error' | a branch label such as 'false' or a Make route filter name. */
+  /** 'main' | 'error' | a branch label such as 'true', 'false', 'else' or 'route'. */
   channel: string;
+  /** Which of the source's outputs this leaves. 0 for a plain sequence. */
+  output: number;
+  /** A side connection that supplies a step (a model, a tool), not a route a run takes. */
+  attachment?: boolean;
   /**
    * A condition sitting on this edge that can stop everything downstream.
    * Make puts filters on the link; n8n puts them in nodes. Both normalise here.

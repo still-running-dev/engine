@@ -25,12 +25,13 @@ describe('dominator analysis', () => {
     expect(zw(r)).toHaveLength(0);
   });
 
-  it('flags both writes an IF dominates', () => {
+  it('does NOT flag the writes of an IF that writes on both branches', () => {
+    // Whichever way the items go, the run writes something.
     const r = analyze(
       wf('t', [manualTrig(), iff('If'), write('SaveA'), write('SaveB')],
         merge(link('Start', 'If'), link('If', 'SaveA', 0), link('If', 'SaveB', 1))),
     );
-    expect(zw(r).map((f) => f.nodeLabel).sort()).toEqual(['SaveA', 'SaveB']);
+    expect(zw(r)).toHaveLength(0);
   });
 
   it('survives a cycle without hanging', () => {

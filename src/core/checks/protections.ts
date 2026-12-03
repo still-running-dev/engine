@@ -9,7 +9,7 @@
  */
 
 import type { Protection, Workflow } from '../model.js';
-import { computeDominators, findAlertNodes, isGuarded } from './zero-write.js';
+import { traceWrites } from './zero-write.js';
 
 export function checkProtections(wf: Workflow): Protection[] {
   const out: Protection[] = [];
@@ -50,31 +50,21 @@ export function checkProtections(wf: Workflow): Protection[] {
     });
   }
 
-  const alertIds = findAlertNodes(wf);
-  const dom = computeDominators(wf);
-  const writes = wf.nodes.filter(
-    (n) => n.role === 'write' && !n.disabled && !alertIds.has(n.id),
-  );
+  const { alertIds, writes } = traceWrites(wf);
 
-  for (const w of writes) {
-    const dominators = dom.get(w.id) ?? new Set<string>();
-    const gates = [...dominators]
-      .filter((d) => d !== w.id)
-      .map((d) => byId.get(d))
-      .filter((n): n is NonNullable<typeof n> => !!n && !!n.zeroEmit);
-
-    if (gates.length === 0) continue;
-    if (!gates.every((g) => isGuarded(wf, g.id))) continue;
+  for (const { node: w, starvers } of writes) {
+    if (starvers.length === 0) continue;
+    if (!starvers.every((s) => s.alert)) continue;
 
     out.push({
       kind: 'guarded-write',
       nodeId: w.id,
       nodeLabel: w.label,
       title: `"${w.label}" is covered if it gets nothing`,
-      detail: `Every step that could starve it — ${gates
+      detail: `Every step that could starve it — ${starvers
         .slice(0, 2)
-        .map((g) => `"${g.label}"`)
-        .join(', ')} — has somewhere else to send the empty case. The quiet run does not vanish.`,
+        .map((s) => s.name)
+        .join(', ')} — has another branch that ends in an alert or an error. The quiet run does not vanish.`,
     });
   }
 

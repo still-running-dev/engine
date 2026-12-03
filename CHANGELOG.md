@@ -1,5 +1,107 @@
 # Changelog
 
+## 2.3.2
+
+Fixes to the zero-write check. Many reports change: findings appear, disappear
+and move in severity. The result shape and `schemaVersion` are the same.
+
+### Branches
+
+**Fixed:** a second branch counted as covering the empty case just by existing,
+so an IF with its `false` output on a No-Op read as covered, in a report that
+also said nothing would surface an empty run. A branch now counts only if it is
+sure to end in an alert or a Stop and Error step. An error output no longer
+covers an empty result.
+
+**Fixed:** when every output of an IF, Switch, if-else or router with a
+fallback route leads to a write, each write was flagged as skippable. It is no
+longer, because every run writes something. A branch that only loops back to
+the same choice (not ready, wait, check again) counts too.
+
+**Fixed:** a finding now says why its own output gets nothing: the condition
+being true, for a write on the `false` output; the fallback, for a write there.
+"Nothing else leaves that step" is only said when nothing does.
+
+**Fixed:** a message behind a No-Op or another message on a `false`, `else` or
+error branch was reported as a skippable data write. It is an alert.
+
+### Severity
+
+**Changed:** an error workflow, an Error Trigger or an error output no longer
+lowers a zero-write severity. An empty run raises no error, so none of them
+hears about it. Only an alert a run can reach without failing, or a stated
+schedule, lowers it. `howToCheck` now says which of the two there is, and no
+longer says something would surface an empty run when nothing would.
+
+### Filters that went unreported
+
+**Fixed:** a model, memory or tool attached to an AI step hid every filter and
+search upstream of it. So did a disabled step.
+
+**Fixed:** a filter on a Make link produced no finding at all. A filter with no
+conditions, which only names the link, is ignored.
+
+**Fixed:** n8n exports that repeat a node id had those steps folded into one.
+Step names are used as ids for such an export, including by `classifyNodes()`.
+
+### n8n classification
+
+These change `classifyNodes()` roles as well as findings.
+
+**Fixed:** an export leaves out a node's default operation, so a default Gmail,
+Outlook, Teams, SendGrid or Brevo send was not a write, and a default Google
+Sheets read was not a search.
+
+**Fixed:** sends from Outlook, Teams, SendGrid, Brevo, Mailgun, Mattermost,
+Google Chat and other messaging nodes were not recognised as writes.
+
+**Fixed:** fetching one thing (a Slack or Telegram "get") was read as a send,
+and fetching a list (Slack history, Discord members) was not read as a search.
+
+**Fixed:** Respond to Webhook was read as a trigger, which hid every filter
+upstream of it.
+
+**Fixed:** the error output of a step with more than one regular output, and of
+several AI nodes, was read as a normal route.
+
+**Fixed:** a connections map with a level missing crashed `analyze()`. It is
+read as far as it can be, with a parse note.
+
+### Make classification
+
+These change `classifyNodes()` roles as well as findings.
+
+**Fixed:** older module ids (`airtable:ActionCreateRecord`,
+`airtable:TriggerWatchRecords`) and `google-sheets:filterRows` were not
+recognised.
+
+**Fixed:** an HTTP request module is a write when its method is POST, PUT or
+PATCH.
+
+**Fixed:** `slack:CreateMessage` was read as creating a record, so it never
+counted as a message.
+
+**Fixed:** AI completions and data converters (OpenAI, Gemini, Create JSON, set
+variable) counted as writes.
+
+**Fixed:** appending, inserting, clearing, moving, editing, publishing and
+several send modules did not count as writes.
+
+**Fixed:** a module that fetches one thing (get a file, a cell, a record, a
+variable) was read as a search that can come back empty. Modules that fetch a
+list still are, including ones that were missed.
+
+**Fixed:** the Iterator under its `builtin:BasicIterator` id, CSV Parse CSV and
+a text parser set to stop on no match are now reported as able to leave nothing
+for the next step. A data store "get a record" is reported as possibly empty.
+
+**Fixed:** everything upstream of an if-else was lost after its merge module,
+including the merge's own filters.
+
+**Fixed:** a router with no fallback route was reported as able to filter
+everything out even when no route had a filter. The filters themselves are now
+what is reported.
+
 ## 2.3.1
 
 **Fixed:** a zero-write finding's "Chain:" listed its steps in the order the

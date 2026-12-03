@@ -40,6 +40,13 @@ export const link = (from: string, to: string, idx = 0): Json => ({
   },
 });
 
+/** One source with a target (or several, or none) on each of its outputs, in order. */
+export const fan = (from: string, ...outputs: Array<string | string[] | null>): Json => ({
+  [from]: {
+    main: outputs.map((to) => [to ?? []].flat().map((name) => ({ node: name, type: 'main', index: 0 }))),
+  },
+});
+
 export const merge = (...objs: Json[]): Json => {
   const out: Json = {};
   for (const o of objs) {

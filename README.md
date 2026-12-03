@@ -53,7 +53,7 @@ an existing contact, then an Airtable "create" to add it if not found.
       "title": "\"Create in CRM\" can be skipped entirely and the run still finishes green",
       "ifItGoesQuiet": "\"Find existing contact\" can find no matching records. Every path to \"Create in CRM\" goes through it, so nothing is written to Airtable, every step shows as successful, and the execution list looks exactly like a normal day. This is the only write in the workflow, so the run does nothing at all.",
       "detail": "Chain: \"Find existing contact\" -> \"Create in CRM\". Nothing else leaves that step, so the empty case reaches nobody.",
-      "howToCheck": "Nothing in this workflow would surface an empty run: no alert branch, no expected rhythm, no error handler. Static analysis can only tell you this is possible. Whether it is happening needs run history: compare items written per run against the same run a week ago."
+      "howToCheck": "Nothing in this workflow would surface an empty run: no alert it can reach, and no expected rhythm. Static analysis can only tell you this is possible. Whether it is happening needs run history: compare items written per run against the same run a week ago."
     }
   ],
   "schemaVersion": 1
@@ -70,15 +70,15 @@ contact`. A search that matches nothing returns zero items — that's not a
 bug, it's what "search" means — and n8n stops there: nothing downstream
 runs, and the execution still shows as a success. `Find existing contact`
 *dominates* `Create in CRM` (every path from the trigger passes through it),
-it can structurally emit zero rows, and nothing else leaves that node to
-catch the empty case — no alert, no error branch, no other output. So this
-is the workflow's only write, gated by the workflow's only search, with
-nobody told either way. That combination is what makes it `critical`
-instead of merely worth knowing.
+it can structurally emit zero rows, and no other branch off that node is
+sure to tell anybody when it does. So this is the workflow's only write,
+gated by the workflow's only search, with nobody told either way. That
+combination is what makes it `critical` instead of merely worth knowing.
 
-Change the graph — add a second path to `Create in CRM`, or an alert off the
-`false` branch, or a declared schedule — and the same check lowers the
-severity or drops the finding, because the run stops being silent. That's
+Change the graph — add a second path to `Create in CRM`, or a branch that
+ends in an alert or an error when the condition fails, or a declared
+schedule — and the same check lowers the severity or drops the finding,
+because the run stops being silent. That's
 computed with dominator analysis, not path enumeration: a 246-node workflow
 has too many paths to walk by hand, and a gate only truly starves a write
 when there's no way around it — which is exactly what "dominates" means.
@@ -101,6 +101,12 @@ when there's no way around it — which is exactly what "dominates" means.
   cannot tell you a workflow wrote nothing yesterday — only that it could,
   silently, and that nobody would know if it did. Whether it's actually
   happening needs run history, which is a different product than a parser.
+- **A branch only counts as telling somebody if it visibly does.** That means
+  a Stop and Error step, or a message sitting on a `false`, `else` or error
+  branch (a No-Op in between is fine). A message behind a step that prepares
+  data is read as that branch's real work.
+- **Error handling does not lower severity.** An empty run raises no error, so
+  an error workflow, an Error Trigger or an error output never hears about it.
 - **A trigger returning zero rows is not itself flagged.** A scheduled
   scenario that finds nothing new today is normal. Static analysis can't
   tell "nothing new" from "the source got renamed" — that needs a volume
@@ -159,7 +165,7 @@ CRITICAL (1)
     node: Create in CRM
     if it goes quiet: "Find existing contact" can find no matching records. Every path to "Create in CRM" goes through it, so nothing is written to Airtable, every step shows as successful, and the execution list looks exactly like a normal day. This is the only write in the workflow, so the run does nothing at all.
     Chain: "Find existing contact" -> "Create in CRM". Nothing else leaves that step, so the empty case reaches nobody.
-    how to check: Nothing in this workflow would surface an empty run: no alert branch, no expected rhythm, no error handler. Static analysis can only tell you this is possible. Whether it is happening needs run history: compare items written per run against the same run a week ago.
+    how to check: Nothing in this workflow would surface an empty run: no alert it can reach, and no expected rhythm. Static analysis can only tell you this is possible. Whether it is happening needs run history: compare items written per run against the same run a week ago.
 
 MEDIUM (1)
   [error-handling] No workflow-level error handler is set

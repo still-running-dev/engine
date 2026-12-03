@@ -14,6 +14,7 @@
 import type {
   Cadence,
   CredentialRef,
+  Split,
   Workflow,
   WorkflowEdge,
   WorkflowNode,
@@ -23,17 +24,41 @@ import type {
 } from '../core/model.js';
 import { guessAuthKind, resolveProvider } from '../core/providers.js';
 
+/** First match wins, so sending comes first: 'slack:CreateMessage' is a message, not a new record. */
 const WRITE_VERBS: Array<[RegExp, WriteKind]> = [
-  [/:add(row|record|item)?/i, 'append'],
-  [/:create/i, 'create'],
-  [/:update/i, 'update'],
+  [/:send|sendmessage|:createa?message|:createatweet|:createpost|:post|:share(image|text|video|article|link)/i, 'send'],
+  [/:add(row|record|item)?|:append|:insert/i, 'append'],
+  [/:create|:copy|:publish/i, 'create'],
+  [/:update|:edit|:move|:set[a-z]*field/i, 'update'],
   [/:upsert|:addupdate/i, 'upsert'],
-  [/:delete|:remove/i, 'delete'],
-  [/:send|:createmessage|:createatweet|:createpost|:post/i, 'send'],
+  [/:delete|:remove|:clear/i, 'delete'],
   [/:uploadfile|:upload/i, 'create'],
 ];
 
-const EMPTY_READ = /:(search|list|get[a-z]*|retrieve|watch[a-z]*|iterate)/i;
+/** These hand over however many results there are, none included. */
+const SEARCH = /:(search|list|watch|iterate|filterrows)|searchquery/i;
+
+/**
+ * A "get" fetches the one thing it is pointed at, unless it asks for several:
+ * 'getSheetContent' and 'selectRows' can come back empty, 'getAFile' cannot.
+ * Case matters: it is how the article in 'getAnOutput' is told from 'getAll'.
+ */
+const READ_VERB = /:(?:[Gg]et|[Rr]etrieve|[Rr]ead|[Ss]elect)([A-Za-z0-9]*)$/;
+const ONE = /^An?[A-Z]/;
+const SEVERAL = /(?:[^su]s\d*|[Cc]ontent|UserMedia)$/;
+
+/** Make's older module ids put a prefix on the verb: 'airtable:ActionCreateRecord' creates a record. */
+const ACTION_PREFIX = /:[Aa]ction(?:-|(?=[A-Z]))/;
+
+/**
+ * Modules that only reshape what the scenario already holds, or ask a model to
+ * write something. Neither stores nor sends anything.
+ */
+const WRITES_NOTHING =
+  /^(builtin|flow|util|json|xml|csv|regexp|markdown|openai[a-z0-9-]*|anthropic[a-z0-9-]*|gemini-ai|google-gemini[a-z-]*|google-vertex-ai|perplexity-ai|open-router|openrouter|mistral[a-z-]*|cohere[a-z-]*|deepseek[a-z-]*|groq[a-z-]*|xai|ai-local-agent|make-ai-[a-z-]*):/i;
+
+/** What a raw request does is in its method, not its id: 'ActionSendData' is also how a page is fetched. */
+const RAW_REQUEST = /^http:|:make[a-z]*apicall$/i;
 
 function moduleApp(module: string): string {
   return (module.split(':')[0] ?? module).replace(/-/g, ' ');
@@ -49,27 +74,55 @@ function prettyLabel(module: string): string {
   return `${words} (${(app ?? '').replace(/-/g, ' ')})`;
 }
 
-function classify(m: any): { role: NodeRole; writeKind?: WriteKind; writeTarget?: string; zeroEmit: ZeroEmit | null } {
-  const module: string = String(m.module ?? '');
-  const lower = module.toLowerCase();
+type Classified = { role: NodeRole; writeKind?: WriteKind; writeTarget?: string; zeroEmit: ZeroEmit | null };
 
-  if (/^builtin:basicrouter/i.test(module)) {
-    return {
-      role: 'gate',
-      zeroEmit: { cause: 'Every route out of this router can filter everything out.', certainty: 'possible' },
-    };
+/** Parsers and lookups that can leave the steps after them with no bundle, though their names do not say search. */
+function emptyHanded(module: string, m: any): Classified | null {
+  const may = (cause: string, certainty: ZeroEmit['certainty']): Classified => ({
+    role: 'transform',
+    zeroEmit: { cause, certainty },
+  });
+  if (/^csv:parsecsv$/i.test(module)) return may('The CSV can have no rows, so nothing downstream runs.', 'structural');
+  // The text parser says so itself, in a setting the export carries.
+  if (/^regexp:/i.test(module) && m.parameters?.continueWhenNoRes === false) {
+    return may('The pattern can match nothing, and the parser is set to stop there.', 'structural');
   }
+  if (/^datastore:(action)?getrecord$/i.test(module)) {
+    return { role: 'read', zeroEmit: { cause: 'The data store may have no record for that key.', certainty: 'possible' } };
+  }
+  return null;
+}
+
+function classify(m: any): Classified {
+  const module: string = String(m.module ?? '');
+  const verb = module.replace(ACTION_PREFIX, ':');
+  const lower = verb.toLowerCase();
+
+  // A router hands every bundle to every route; what stops one is the filter on
+  // the route. `readSplit` covers the exception, a fallback route.
+  if (/^builtin:basicrouter/i.test(module)) return { role: 'gate', zeroEmit: null };
   if (/^builtin:basicifelse/i.test(module)) {
     return { role: 'gate', zeroEmit: { cause: 'The condition can be false for every bundle.', certainty: 'structural' } };
   }
-  if (/^builtin:basicfeeder|:iterate/i.test(module)) {
+  if (/^builtin:basic(feeder|iterator)|:iterate/i.test(module)) {
     return { role: 'loop', zeroEmit: { cause: 'The array being iterated can be empty, so nothing downstream runs.', certainty: 'structural' } };
   }
   if (/^builtin:basicaggregator|:aggregate/i.test(module)) return { role: 'transform', zeroEmit: null };
 
   // A watch* module at the head of a flow is the trigger.
-  if (/^[a-z0-9-]+:watch/i.test(module) || /gateway:customwebhook/i.test(module)) {
+  if (/^[a-z0-9-]+:(watch|trigger(watch|new))/i.test(module) || /gateway:customwebhook/i.test(module)) {
     return { role: 'trigger', zeroEmit: null };
+  }
+
+  const empty = emptyHanded(module, m);
+  if (empty) return empty;
+
+  if (WRITES_NOTHING.test(module)) return { role: 'other', zeroEmit: null };
+
+  if (RAW_REQUEST.test(module)) {
+    return /^(post|put|patch)$/i.test(String(m.mapper?.method))
+      ? { role: 'write', writeKind: 'send', writeTarget: 'an API', zeroEmit: null }
+      : { role: 'other', zeroEmit: null };
   }
 
   for (const [re, kind] of WRITE_VERBS) {
@@ -78,14 +131,15 @@ function classify(m: any): { role: NodeRole; writeKind?: WriteKind; writeTarget?
     }
   }
 
-  if (EMPTY_READ.test(lower)) {
+  const read = READ_VERB.exec(verb)?.[1];
+  if (SEARCH.test(lower) || (read !== undefined && !ONE.test(read) && SEVERAL.test(read))) {
     return {
       role: 'read',
       zeroEmit: { cause: `The ${moduleApp(module)} search can return no bundles.`, certainty: 'structural' },
     };
   }
 
-  return { role: 'other', zeroEmit: null };
+  return { role: read === undefined ? 'other' : 'read', zeroEmit: null };
 }
 
 /** Connections hide in two places depending on how the blueprint was produced. */
@@ -115,17 +169,83 @@ function readConnections(m: any): CredentialRef[] {
   return out;
 }
 
+/**
+ * A filter on the link into a module. One with an empty condition list is only a
+ * label on the link, and stops nothing.
+ */
+function readFilter(m: any): WorkflowEdge['gate'] {
+  const filter = m?.filter;
+  if (!filter) return null;
+  if (Array.isArray(filter.conditions) && filter.conditions.flat().length === 0) return null;
+  const name = String(filter.name ?? '').trim();
+  return { label: name, cause: `${name ? `The filter "${name}"` : 'An unnamed filter'} can match nothing.` };
+}
+
+/** The route a router sends what no other route took, named by position in `parameters.else`. */
+function fallbackRoute(m: any): number | null {
+  const index = m?.parameters?.else;
+  return /^builtin:basicrouter/i.test(String(m?.module)) && m.routes?.[index] ? Number(index) : null;
+}
+
+/**
+ * An if-else, or a router with a fallback route, deals bundles between its
+ * outputs. Every other step, a plain router included, feeds all of them.
+ */
+function readSplit(m: any): { split: Split; zeroEmit: ZeroEmit } | null {
+  const fallback = fallbackRoute(m);
+  if (fallback !== null) {
+    const outputs: number[] = m.routes.map((_: unknown, i: number) => i);
+    const cause = 'Every bundle can take another route, leaving nothing for the fallback route.';
+    // A fallback route with conditions of its own can turn bundles away too.
+    const filtered = readFilter(m.routes[fallback].flow?.[0]) !== null;
+    return {
+      split: {
+        everyItemTakes: filtered ? null : outputs,
+        emptyOutput: Object.fromEntries(outputs.map((o) => [o, o === fallback ? cause : null])),
+      },
+      zeroEmit: { cause, certainty: 'structural' },
+    };
+  }
+
+  if (!/^builtin:basicifelse/i.test(String(m?.module))) return null;
+  const branches: any[] = m.branches ?? [];
+  const live = branches.map((b, i) => ({ b, i })).filter(({ b }) => b.disabled !== true);
+  const condition = 'The condition can be false for every bundle.';
+  return {
+    split: {
+      everyItemTakes: live.some(({ b }) => b.type === 'else') ? live.map(({ i }) => i) : null,
+      emptyOutput: Object.fromEntries(
+        branches.map((b, i) => [
+          i,
+          b.type === 'else' ? 'Every bundle can meet a condition, leaving nothing for the else branch.' : condition,
+        ]),
+      ),
+    },
+    zeroEmit: { cause: condition, certainty: 'structural' },
+  };
+}
+
 interface Flat {
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
 }
 
+/** Where an if-else branch that carries on leaves off: what its merge module picks up. */
+interface BranchEnd {
+  from: string;
+  channel: string;
+  output: number;
+  branch: number;
+}
+
 /** Walk the nested flow, emitting nodes and the edges implied by sequence. */
-function flatten(flow: any[], prevId: string | null, acc: Flat, channel = 'main'): string | null {
+function flatten(flow: any[], prevId: string | null, acc: Flat, channel = 'main', output = 0): string | null {
   let last = prevId;
+  let merging: BranchEnd[] = [];
   for (const m of flow ?? []) {
     const id = String(m.id ?? `${acc.nodes.length}`);
     const c = classify(m);
+    const routing = readSplit(m);
     const label = m?.metadata?.designer?.name || prettyLabel(String(m.module ?? id));
 
     acc.nodes.push({
@@ -135,7 +255,8 @@ function flatten(flow: any[], prevId: string | null, acc: Flat, channel = 'main'
       role: c.role,
       writeKind: c.writeKind,
       writeTarget: c.writeTarget,
-      zeroEmit: c.zeroEmit,
+      zeroEmit: routing?.zeroEmit ?? c.zeroEmit,
+      split: routing?.split,
       credentials: readConnections(m),
       errorHandling: {
         hasErrorBranch: Array.isArray(m.onerror) && m.onerror.length > 0,
@@ -147,26 +268,36 @@ function flatten(flow: any[], prevId: string | null, acc: Flat, channel = 'main'
     });
 
     if (last) {
-      acc.edges.push({
-        from: last,
-        to: id,
-        channel,
-        gate: m.filter
-          ? {
-              label: String(m.filter.name ?? 'filter'),
-              cause: `The filter "${m.filter.name ?? 'unnamed'}" can match nothing.`,
-            }
-          : null,
-      });
+      acc.edges.push({ from: last, to: id, channel, output, gate: readFilter(m) });
       channel = 'main';
+      output = 0;
     }
+    if (/^builtin:basicmerge/i.test(String(m.module))) {
+      for (const end of merging) {
+        // The merge can filter each branch on its way in.
+        const gate = readFilter({ filter: m.filters?.[end.branch] });
+        acc.edges.push({ from: end.from, to: id, channel: end.channel, output: end.output, gate });
+      }
+    }
+    merging = [];
 
-    for (const route of m.routes ?? []) {
-      flatten(route.flow ?? [], id, acc, 'route');
-    }
-    for (const branch of m.branches ?? []) {
-      flatten(branch.flow ?? [], id, acc, branch.type === 'else' ? 'else' : 'branch');
-    }
+    const fallback = fallbackRoute(m);
+    (m.routes ?? []).forEach((route: any, i: number) => {
+      // Only a fallback with no conditions of its own is a catch-all 'else'.
+      const catchAll = i === fallback && !readFilter(route.flow?.[0]);
+      flatten(route.flow ?? [], id, acc, catchAll ? 'else' : 'route', i);
+    });
+    (m.branches ?? []).forEach((branch: any, i: number) => {
+      const side = branch.type === 'else' ? 'else' : 'branch';
+      const end = flatten(branch.flow ?? [], id, acc, side, i);
+      if (branch.merge !== true || branch.disabled === true || end === null) return;
+      // An empty branch runs straight from the if-else into the merge.
+      merging.push(
+        end === id
+          ? { from: id, channel: side, output: i, branch: i }
+          : { from: end, channel: 'main', output: 0, branch: i },
+      );
+    });
     for (const handler of m.onerror ?? []) {
       const hFlow = Array.isArray(handler?.flow) ? handler.flow : [handler];
       flatten(hFlow, id, acc, 'error');
